@@ -1,0 +1,149 @@
+"""
+模型训练模块 (model_trainer.py)：
+1. 计算 4h 三重障碍波段标签；
+2. 执行 Walk-Forward 滚动非负脊回归训练（严格零未来函数）；
+3. 将所有滚动窗口权重轨迹及最新实盘模型参数持久化保存为 JSON 模型文件，供 model_loader 直接读取复用。
+"""
+
+import numpy as np
+import pandas as pd
+
+from .config import (
+    BEIJING_TZ,
+    FACTOR_NAMES,
+    FEE_RATE,
+    TB_HORIZON_BARS,
+    TB_PT_PCT,
+    TB_SL_PCT,
+    TF_MS,
+    WF_RETRAIN_STEP_BARS,
+    WF_TRAIN_WINDOW_BARS,
+    atomic_write_json,
+)
+
+MODEL_SCHEMA_VERSION = "wf_ridge_v5.2"
+DEFAULT_PRIOR_WEIGHTS = [0.14, 0.13, 0.11, 0.22, 0.13, 0.10, 0.10, 0.07]
+
+
+def compute_triple_barrier_4h_labels(c: np.ndarray, h: np.ndarray, l: np.ndarray) -> np.ndarray:
+    n = len(c)
+    y = np.zeros(n, dtype=float)
+    if n <= 20:
+        return y
+
+    roundtrip_fee = 2.0 * FEE_RATE
+    s_h = pd.Series(h)
+    s_l = pd.Series(l)
+    s_c = pd.Series(c)
+
+    max_h_fast = s_h.iloc[::-1].rolling(60, min_periods=1).max().iloc[::-1].shift(-1).to_numpy()
+    min_l_fast = s_l.iloc[::-1].rolling(60, min_periods=1).min().iloc[::-1].shift(-1).to_numpy()
+    max_h_full = s_h.iloc[::-1].rolling(TB_HORIZON_BARS, min_periods=1).max().iloc[::-1].shift(-1).to_numpy()
+    min_l_full = s_l.iloc[::-1].rolling(TB_HORIZON_BARS, min_periods=1).min().iloc[::-1].shift(-1).to_numpy()
+    c_end = s_c.shift(-TB_HORIZON_BARS).bfill().to_numpy()
+
+    safe_c = np.maximum(c, 1e-9)
+    up_fast = np.nan_to_num((max_h_fast / safe_c) - 1.0, nan=0.0)
+    dn_fast = np.nan_to_num(1.0 - (min_l_fast / safe_c), nan=0.0)
+    up_full = np.nan_to_num((max_h_full / safe_c) - 1.0, nan=0.0)
+    dn_full = np.nan_to_num(1.0 - (min_l_full / safe_c), nan=0.0)
+    net_end = np.nan_to_num((c_end / safe_c) - 1.0 - roundtrip_fee, nan=0.0)
+
+    hit_sl = (dn_fast >= TB_SL_PCT) | ((dn_full >= TB_SL_PCT) & (up_full < TB_PT_PCT))
+    hit_pt = (~hit_sl) & ((up_fast >= TB_PT_PCT) | ((up_full >= TB_PT_PCT) & (dn_full < TB_SL_PCT)))
+
+    y = np.where(hit_pt, 1.0, np.where(hit_sl, -1.0, np.clip(net_end / TB_PT_PCT, -0.8, 0.8)))
+    if n > TB_HORIZON_BARS:
+        y[-TB_HORIZON_BARS:] = 0.0
+    return np.nan_to_num(y, nan=0.0)
+
+
+def train_walk_forward_model(
+    feature_df: pd.DataFrame,
+    model_save_path: str | None = None,
+) -> dict:
+    """
+    执行 Walk-Forward 滚动模型训练并生成可持久化的模型字典 artifact。
+    若传入 model_save_path，则原子写入本地 JSON 文件。
+    """
+    n = len(feature_df)
+    ts_arr = feature_df["ts_1m"].to_numpy(dtype=np.int64)
+    c = feature_df["mnt_close"].to_numpy(dtype=float)
+    h = feature_df["mnt_high"].to_numpy(dtype=float)
+    l = feature_df["mnt_low"].to_numpy(dtype=float)
+    is_crit = feature_df["is_critical_point"].to_numpy(dtype=bool)
+    X = np.nan_to_num(feature_df[FACTOR_NAMES].to_numpy(dtype=float), nan=0.0)
+    k_dim = len(FACTOR_NAMES)
+
+    y_tb = compute_triple_barrier_4h_labels(c, h, l)
+
+    prior_w = np.array(DEFAULT_PRIOR_WEIGHTS, dtype=float)
+    prior_w = prior_w / np.sum(prior_w)
+
+    latest_w = prior_w.copy()
+    latest_b = 0.0
+    eye = np.eye(k_dim)
+    retrain_count = 0
+    windows_schedule: list[dict] = []
+
+    for test_start in range(0, n, WF_RETRAIN_STEP_BARS):
+        test_end = min(n, test_start + WF_RETRAIN_STEP_BARS)
+        train_end = test_start - TB_HORIZON_BARS
+        train_start = max(1500, train_end - WF_TRAIN_WINDOW_BARS)
+
+        w_curr = prior_w.copy()
+        b_curr = 0.0
+        if train_end > train_start + 3000:
+            crit_rel_idx = np.flatnonzero(is_crit[train_start:train_end])[::5]
+            if len(crit_rel_idx) >= 25:
+                X_tr = X[train_start + crit_rel_idx]
+                y_tr = y_tb[train_start + crit_rel_idx]
+                y_mean = float(np.mean(y_tr))
+                reg_lambda = max(35.0, 0.30 * len(y_tr))
+                w_ols = np.linalg.solve(
+                    X_tr.T @ X_tr + reg_lambda * eye,
+                    X_tr.T @ (y_tr - y_mean) + reg_lambda * 0.40 * prior_w,
+                )
+                w_pos = np.clip(np.nan_to_num(w_ols, nan=0.0), 0.0, 0.35)
+                if float(np.sum(w_pos)) > 1e-9:
+                    w_curr = 0.60 * (w_pos / np.sum(w_pos)) + 0.40 * prior_w
+                    w_curr = w_curr / np.sum(w_curr)
+                b_curr = float(np.clip(y_mean * 0.20, -0.10, 0.10))
+                latest_w = w_curr.copy()
+                latest_b = b_curr
+                retrain_count += 1
+
+        windows_schedule.append(
+            {
+                "start_ts": int(ts_arr[test_start]),
+                "end_ts": int(ts_arr[test_end - 1]),
+                "weights": [round(float(x), 6) for x in w_curr],
+                "intercept": round(float(b_curr), 6),
+            }
+        )
+
+    now_bj = pd.Timestamp.now(tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    artifact = {
+        "schema_version": MODEL_SCHEMA_VERSION,
+        "trained_at_beijing": now_bj,
+        "feature_names": list(FACTOR_NAMES),
+        "retrain_count": retrain_count,
+        "earliest_data_ts": int(ts_arr[0]) if n > 0 else 0,
+        "trained_last_ts": int(ts_arr[-1]) if n > 0 else 0,
+        "retrain_step_ms": int(WF_RETRAIN_STEP_BARS * TF_MS),
+        "latest_weights": {fn: round(float(latest_w[idx]), 4) for idx, fn in enumerate(FACTOR_NAMES)},
+        "latest_weights_vec": [round(float(x), 6) for x in latest_w],
+        "latest_intercept": round(float(latest_b), 6),
+        "windows": windows_schedule,
+    }
+
+    if model_save_path:
+        atomic_write_json(artifact, model_save_path)
+        print(
+            f"  - [模型训练完成并已落盘] 滚动重训 {retrain_count} 个周期窗口 -> {model_save_path}",
+            flush=True,
+        )
+    else:
+        print(f"  - [模型训练完成] 共滚动重训 {retrain_count} 个周期窗口", flush=True)
+
+    return artifact

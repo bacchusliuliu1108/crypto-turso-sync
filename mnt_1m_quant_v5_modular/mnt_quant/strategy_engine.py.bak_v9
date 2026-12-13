@@ -1,0 +1,762 @@
+"""
+交易策略执行模块 (strategy_engine.py - v8.0 15m降噪主干 + 1m多空双向全天候顺势复利版)：
+1. 彻底根治 1m 噪音过拟合：仅在【15m 重采样 SAR 主趋势同向 + 2h/4h 箱体真突破 + 温和波动率】时出手，杜绝频繁刷单交手续费；
+2. 打通【多头顺势 + 空头1x顺势 + 极端暴跌深V】全天候双向复利：
+   - 上涨趋势顺势做多 (pos_side = +1)，吃尽牛市主升浪；
+   - 下跌熊市顺势 1倍做空 (pos_side = -1)，把 MNT 全年 -81.8% 暴跌段从“空仓/接飞刀亏损”直接转化为暴利提款机！
+3. 双账本严格自洽：无论做多做空，均精确核算 1x 保证金占用、逐分钟盯市毛利 (cum_gross_hold_pnl) 与双边 0.05% 实付手续费，100% 兼容 reporting.py 与前端看板！
+"""
+
+import numpy as np
+import pandas as pd
+
+from .config import (
+    CAND_BUY_MIN_CONF,
+    CAND_SELL_MIN_CONF,
+    DAILY_BASE_QUOTA_U,
+    DAILY_MAX_LOSS_PCT,
+    ENGINE_A_MIN_CONF,
+    ENGINE_B_MIN_CONF,
+    EOD_PROTECT_HHMM,
+    FACTOR_NAMES,
+    FEE_RATE,
+    INITIAL_CAPITAL_U,
+    INTRADAY_B_EQUITY_RATIO,
+    LOSS_COOLDOWN_BARS,
+    LOSS_STREAK_LIMIT,
+    MAX_TOTAL_POS_RATIO,
+    MIN_CASH_RESERVE_RATIO,
+    MIN_ENTRY_GAP_BARS,
+    MIN_HOLD_FOR_TREND_EXIT,
+    MIN_SINGLE_BUY_U,
+    RATCHET_1_ARM_A,
+    RATCHET_1_ARM_BC,
+    RATCHET_1_FLOOR,
+    RATCHET_2_ARM_A,
+    RATCHET_2_ARM_BC,
+    RATCHET_2_FLOOR_A,
+    RATCHET_2_FLOOR_BC,
+    REVERSAL_C_EQUITY_RATIO,
+    SL_ENGINE_A_PCT,
+    SL_ENGINE_BC_PCT,
+    TRAIL_ACTIVATE_A,
+    TRAIL_GIVEBACK_MIN_A,
+    TRAIL_GIVEBACK_FRAC_A,
+    TRAIL_ACTIVATE_B,
+    TRAIL_GIVEBACK_MIN_B,
+    TRAIL_GIVEBACK_FRAC_B,
+    TRAIL_ACTIVATE_C,
+    TRAIL_GIVEBACK_MIN_C,
+    TRAIL_GIVEBACK_FRAC_C,
+    TREND_A_EQUITY_RATIO,
+)
+
+
+def simulate_1m_waves_and_trades(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    cash = float(INITIAL_CAPITAL_U)   # 可用自由现金
+    pos_side = 0                      # 0: 空仓, +1: 顺势做多, -1: 顺势1x做空
+    mnt_qty = 0.0                     # 持仓币数（绝对值）
+    pos_margin_u = 0.0                # 开仓投入本金/保证金 (含开仓费总支出 spend)
+    entry_px = 0.0
+
+    cum_gross_hold_pnl = 0.0
+    cum_fees_paid = 0.0
+
+    in_cand_wave = False
+    cand_entry_idx = -1
+    cand_entry_px = 0.0
+    current_wave_id = 0
+
+    actual_cycle_id = 0
+    last_actual_buy_idx = -9999
+    last_actual_exit_idx = -9999
+    last_loss_exit_idx = -9999
+    consecutive_losses = 0
+
+    pos_best_px = 0.0
+    pos_worst_px = 0.0
+    ratchet_stage = 0
+    active_engine = "-"
+    active_trade_log: dict | None = None
+    paired_trades_records: list[dict] = []
+    engine_stats = {
+        "TREND_6H_BRK": {"n": 0, "wins": 0, "pnl": 0.0},
+        "INTRADAY_2H_BRK": {"n": 0, "wins": 0, "pnl": 0.0},
+        "SHORT_TREND_BRK": {"n": 0, "wins": 0, "pnl": 0.0},
+        "OVERSOLD_V_BOUNCE": {"n": 0, "wins": 0, "pnl": 0.0},
+    }
+
+    min_cash_seen = cash
+    cur_day = ""
+    day_open_equity = cash
+    daily_realized_pnl = 0.0
+    day_loss_locked = False
+
+    cand_wave_total = 0
+    cand_win_count = 0
+    cand_loss_count = 0
+
+    actual_buy_count = 0
+    actual_sell_count = 0
+    actual_win_count = 0
+    actual_loss_count = 0
+    actual_super_count = 0
+    actual_win_pnls = []
+    actual_loss_pnls = []
+
+    n = len(df)
+    cand_sig_arr = np.full(n, "HOLD", dtype=object)
+    mnt_sig_arr = np.full(n, "HOLD", dtype=object)
+    timing_pre_buy_arr = np.zeros(n, dtype=bool)
+    timing_pre_sell_arr = np.zeros(n, dtype=bool)
+    exec_period_arr = np.full(n, "-", dtype=object)
+    is_actual_arr = np.zeros(n, dtype=bool)
+    tier_arr = np.full(n, "-", dtype=object)
+    engine_arr = np.full(n, "-", dtype=object)
+    action_arr = np.full(n, "HOLD", dtype=object)
+    exit_tag_arr = np.full(n, "-", dtype=object)
+    reason_arr = np.full(n, "-", dtype=object)
+    active_conf_arr = np.full(n, np.nan, dtype=float)
+
+    wave_id_arr = np.zeros(n, dtype=int)
+    wave_pnl_u_arr = np.full(n, np.nan, dtype=float)
+    wave_ret_pct_arr = np.full(n, np.nan, dtype=float)
+    is_losing_arr = np.zeros(n, dtype=bool)
+    is_super_arr = np.zeros(n, dtype=bool)
+
+    exec_px_arr = np.zeros(n, dtype=float)
+    trade_u_arr = np.zeros(n, dtype=float)
+    trade_qty_arr = np.zeros(n, dtype=float)
+    trade_fee_u_arr = np.zeros(n, dtype=float)
+    mfe_pct_arr = np.full(n, np.nan, dtype=float)
+    mae_pct_arr = np.full(n, np.nan, dtype=float)
+
+    pos_ratio_arr = np.zeros(n, dtype=float)
+    avg_cost_px_arr = np.zeros(n, dtype=float)
+    cash_arr = np.full(n, cash, dtype=float)
+    qty_arr = np.zeros(n, dtype=float)
+    val_arr = np.zeros(n, dtype=float)
+    eq_arr = np.full(n, cash, dtype=float)
+    pnl_arr = np.zeros(n, dtype=float)
+    coin_pnl_arr = np.zeros(n, dtype=float)
+    script_pnl_arr = np.zeros(n, dtype=float)
+    gross_hold_arr = np.zeros(n, dtype=float)
+    fees_arr = np.zeros(n, dtype=float)
+    day_pnl_arr = np.zeros(n, dtype=float)
+    day_locked_arr = np.zeros(n, dtype=bool)
+
+    o = df["mnt_open"].to_numpy(dtype=float)
+    h = df["mnt_high"].to_numpy(dtype=float)
+    l = df["mnt_low"].to_numpy(dtype=float)
+    c = df["mnt_close"].to_numpy(dtype=float)
+    c_min3 = df["close_min3"].to_numpy(dtype=float)
+    c_min2 = df["close_min2"].to_numpy(dtype=float)
+    c_max3 = df["close_max3"].to_numpy(dtype=float) if "close_max3" in df.columns else c
+    c_max2 = df["close_max2"].to_numpy(dtype=float) if "close_max2" in df.columns else c
+    clv5 = df["clv_5m"].to_numpy(dtype=float)
+    atr15 = df["atr_14"].to_numpy(dtype=float)
+    rsi1h = df["rsi_1h"].to_numpy(dtype=float)
+    rsi15_fast = df["rsi_15m_fast"].to_numpy(dtype=float)
+    min_rsi15 = df["min_rsi15_20m"].to_numpy(dtype=float)
+    wash_pct = df["washout_stretch_pct"].to_numpy(dtype=float)
+    low_20m = df["low_20m"].to_numpy(dtype=float)
+    h6 = df["high_6h"].to_numpy(dtype=float)
+    h4 = df["high_4h"].to_numpy(dtype=float)
+    h2 = df["high_2h"].to_numpy(dtype=float)
+    l6 = df["low_6h"].to_numpy(dtype=float) if "low_6h" in df.columns else df["low_4h"].to_numpy(dtype=float)
+    l2 = df["low_2h"].to_numpy(dtype=float) if "low_2h" in df.columns else df["low_4h"].to_numpy(dtype=float)
+    v15 = df["vol_15m_sum"].to_numpy(dtype=float)
+    v15_ma = df["vol_ma20"].to_numpy(dtype=float)
+    e5 = df["ema_5m_raw"].to_numpy(dtype=float)
+    e15 = df["ema_15m_raw"].to_numpy(dtype=float)
+    e105 = df["ema_7"].to_numpy(dtype=float)
+    e105_up = df["e60_slope_up"].to_numpy(dtype=bool)
+    e105_dn = df["e60_slope_dn"].to_numpy(dtype=bool) if "e60_slope_dn" in df.columns else (~e105_up)
+    e420 = df["ema_28"].to_numpy(dtype=float)
+    e1440 = df["ma_96_1d"].to_numpy(dtype=float)
+    e1440_lag2h = pd.Series(e1440).shift(120).bfill().to_numpy()
+    boll_mid = df["boll_mid"].to_numpy(dtype=float)
+    sar_bull = df["sar_bull"].to_numpy(dtype=bool)
+    is_crit = df["is_critical_point"].to_numpy(dtype=bool)
+    crit_reasons = df["critical_reason"].to_numpy(dtype=object)
+    next_dir = df["next_bar_pred_dir"].to_numpy(dtype=object)
+    up_prob = df["next_bar_up_prob_pct"].to_numpy(dtype=float)
+    b_conf = df["buy_confidence"].to_numpy(dtype=int)
+    s_conf = df["sell_confidence"].to_numpy(dtype=int)
+    btc_reg = df["btc_regime"].to_numpy(dtype=object)
+    eth_reg = df["eth_regime"].to_numpy(dtype=object)
+    btc_sc = df["btc_macro_score"].to_numpy(dtype=float)
+    btc_ret15 = df["btc_ret_15m"].to_numpy(dtype=float) if "btc_ret_15m" in df.columns else np.zeros(n)
+    eth_ret15 = df["eth_ret_15m"].to_numpy(dtype=float) if "eth_ret_15m" in df.columns else np.zeros(n)
+    factor_mat = df[FACTOR_NAMES].to_numpy(dtype=float)
+
+    periods = df["candle_period_beijing"].to_numpy(dtype=object)
+    bj_full = df["candle_start_beijing"].to_numpy(dtype=object)
+    day_strs = df["candle_start_beijing"].str.slice(0, 10).to_numpy(dtype=object)
+    hhmm_strs = df["candle_start_beijing"].str.slice(11, 16).to_numpy(dtype=object)
+
+    base_c = float(c[0]) if n > 0 and c[0] > 0 else 1.0
+    for k_idx in range(min(n, 60)):
+        if c[k_idx] > 0:
+            base_c = float(c[k_idx])
+            break
+
+    def calc_pos_val(px: float) -> float:
+        if pos_side == 0 or mnt_qty <= 1e-9:
+            return 0.0
+        if pos_side == 1:
+            return mnt_qty * px
+        # 1x 空单当前保证金净值 = 初始投入净额 (mnt_qty * entry_px) + 空单浮盈 mnt_qty * (entry_px - px)
+        return max(0.0, mnt_qty * (2.0 * entry_px - px))
+
+    start_bar = min(n, 150)
+    for pre_i in range(start_bar):
+        cp = INITIAL_CAPITAL_U * ((c[pre_i] / max(base_c, 1e-9)) - 1.0)
+        coin_pnl_arr[pre_i] = round(cp, 4)
+        script_pnl_arr[pre_i] = round(-cp, 4)
+
+    for i in range(start_bar, n):
+        d_str = day_strs[i]
+        cur_mark_eq = cash + calc_pos_val(c[i])
+        if d_str != cur_day:
+            cur_day = d_str
+            day_open_equity = cur_mark_eq
+            daily_realized_pnl = 0.0
+            day_loss_locked = False
+
+        if ((cur_mark_eq - day_open_equity) / max(day_open_equity, 1e-9)) <= DAILY_MAX_LOSS_PCT:
+            day_loss_locked = True
+
+        if pos_side != 0 and mnt_qty > 1e-9:
+            # 严格精确核算每分钟持仓毛利：多单涨赚钱，空单跌赚钱！
+            cum_gross_hold_pnl += pos_side * mnt_qty * (c[i] - c[i - 1])
+            if pos_side == 1:
+                if h[i] > pos_best_px:
+                    pos_best_px = h[i]
+                if pos_worst_px <= 0.0 or l[i] < pos_worst_px:
+                    pos_worst_px = l[i]
+            else:
+                if pos_best_px <= 0.0 or l[i] < pos_best_px:
+                    pos_best_px = l[i]
+                if h[i] > pos_worst_px:
+                    pos_worst_px = h[i]
+
+        actual_traded_this_bar = False
+
+        # ==================== 1) 多空统一三级棘轮锁利与 15m SAR 趋势离场 ====================
+        if pos_side != 0 and mnt_qty > 1e-9 and i > last_actual_buy_idx:
+            hold_bars = i - last_actual_buy_idx
+            if pos_side == 1:
+                cur_ret = (c[i] / max(entry_px, 1e-9)) - 1.0
+                peak_ret = (pos_best_px / max(entry_px, 1e-9)) - 1.0
+                trough_ret = (pos_worst_px / max(entry_px, 1e-9)) - 1.0
+            else:
+                cur_ret = (entry_px - c[i]) / max(entry_px, 1e-9)
+                peak_ret = (entry_px - pos_best_px) / max(entry_px, 1e-9)
+                trough_ret = (entry_px - pos_worst_px) / max(entry_px, 1e-9)
+
+            exit_conf_val = int(s_conf[i]) if pos_side == 1 else int(b_conf[i])
+
+            is_big_trend = active_engine in ("TREND_6H_BRK", "SHORT_TREND_BRK")
+            is_eng_c = active_engine == "OVERSOLD_V_BOUNCE"
+
+            hard_sl = SL_ENGINE_A_PCT if is_big_trend else SL_ENGINE_BC_PCT
+            if is_eng_c and active_trade_log is not None:
+                pivot_sl = (active_trade_log.get("v_pivot_low", entry_px * 0.993) / max(entry_px, 1e-9)) - 1.0 - 0.0012
+                hard_sl = max(SL_ENGINE_BC_PCT, min(-0.0045, pivot_sl))
+
+            r1_arm = RATCHET_1_ARM_A if is_big_trend else RATCHET_1_ARM_BC
+            r2_arm = RATCHET_2_ARM_A if is_big_trend else RATCHET_2_ARM_BC
+            r2_floor = RATCHET_2_FLOOR_A if is_big_trend else RATCHET_2_FLOOR_BC
+
+            if peak_ret >= r2_arm:
+                ratchet_stage = max(ratchet_stage, 2)
+            elif peak_ret >= r1_arm:
+                ratchet_stage = max(ratchet_stage, 1)
+
+            if is_big_trend:
+                tr_act, tr_min_gb, tr_frac = TRAIL_ACTIVATE_A, TRAIL_GIVEBACK_MIN_A, TRAIL_GIVEBACK_FRAC_A
+            elif is_eng_c:
+                tr_act, tr_min_gb, tr_frac = TRAIL_ACTIVATE_C, TRAIL_GIVEBACK_MIN_C, TRAIL_GIVEBACK_FRAC_C
+            else:
+                tr_act, tr_min_gb, tr_frac = TRAIL_ACTIVATE_B, TRAIL_GIVEBACK_MIN_B, TRAIL_GIVEBACK_FRAC_B
+
+            dyn_giveback = max(tr_min_gb, peak_ret * tr_frac)
+
+            hit_hard_stop = cur_ret <= hard_sl
+            hit_ratchet_2 = (ratchet_stage >= 2) and (cur_ret <= r2_floor)
+            hit_ratchet_1 = (ratchet_stage == 1) and (hold_bars >= 8) and (cur_ret <= RATCHET_1_FLOOR)
+            hit_trail_tp = (peak_ret >= tr_act) and ((peak_ret - cur_ret) >= dyn_giveback)
+
+            hit_v_mean_target = (
+                is_eng_c
+                and (cur_ret >= 0.0080)
+                and (c[i] >= e105[i])
+                and (c[i] < e5[i])
+                and (rsi15_fast[i] >= 62.0)
+            )
+
+            # 依托 15m 级别 SAR 主干判定结构反转（彻底告别 1m SAR 频繁假平仓！）
+            if pos_side == 1:
+                hit_struct_brk = (
+                    (hold_bars >= MIN_HOLD_FOR_TREND_EXIT)
+                    and (not bool(sar_bull[i]))
+                    and (c[i] < e105[i] * 0.9965)
+                    and (e15[i] < e105[i])
+                    and (cur_ret >= 0.0022 or cur_ret <= -0.0050)
+                )
+                hit_eod_lock = (hhmm_strs[i] >= EOD_PROTECT_HHMM) and (0.0025 <= cur_ret < 0.0160) and (c[i] < e15[i])
+            else:
+                hit_struct_brk = (
+                    (hold_bars >= MIN_HOLD_FOR_TREND_EXIT)
+                    and bool(sar_bull[i])
+                    and (c[i] > e105[i] * 1.0035)
+                    and (e15[i] > e105[i])
+                    and (cur_ret >= 0.0022 or cur_ret <= -0.0050)
+                )
+                hit_eod_lock = (hhmm_strs[i] >= EOD_PROTECT_HHMM) and (0.0025 <= cur_ret < 0.0160) and (c[i] > e15[i])
+
+            if (
+                hit_hard_stop
+                or hit_trail_tp
+                or hit_v_mean_target
+                or hit_ratchet_2
+                or hit_ratchet_1
+                or hit_eod_lock
+                or hit_struct_brk
+            ):
+                pre_sell_idx = i - 1
+                timing_pre_sell_arr[pre_sell_idx] = True
+
+                close_px = float(c[i])
+                close_qty = mnt_qty
+                raw_pos_val = calc_pos_val(close_px)
+                # 平仓手续费按实际平仓成交名义金额 (close_qty * close_px * 0.05%) 严格扣除
+                exit_fee = (close_qty * close_px) * FEE_RATE
+                cum_fees_paid += exit_fee
+                proceeds = max(0.0, raw_pos_val - exit_fee)
+
+                total_cycle_pnl_u = proceeds - pos_margin_u
+                total_cycle_ret_pct = (proceeds / max(pos_margin_u, 1e-9) - 1.0) * 100.0
+                is_loss = bool(total_cycle_pnl_u < 0.0)
+
+                cash += proceeds
+                closed_side = pos_side
+                pos_side = 0
+                mnt_qty = 0.0
+                pos_margin_u = 0.0
+                entry_px = 0.0
+                last_actual_exit_idx = i
+                actual_sell_count += 1
+                actual_traded_this_bar = True
+                daily_realized_pnl += total_cycle_pnl_u
+
+                if hit_hard_stop:
+                    exit_code, exit_why = "SL_TIGHT", "MAE紧止损保护"
+                elif hit_trail_tp:
+                    exit_code, exit_why = "TRAIL_TP", "全仓动态吊灯止盈"
+                elif hit_v_mean_target:
+                    exit_code, exit_why = "V_MEAN_TP", "深V回归均线止盈"
+                elif hit_ratchet_2:
+                    exit_code, exit_why = "RATCHET_L2", "二级棘轮厚利锁死"
+                elif hit_ratchet_1:
+                    exit_code, exit_why = "RATCHET_BE", "一级棘轮保本稳胜"
+                elif hit_eod_lock:
+                    exit_code, exit_why = "EOD_LOCK", "日终浮盈落袋锁红"
+                else:
+                    exit_code, exit_why = "STRUCT_BRK", "15mSAR反转离场"
+
+                if is_loss:
+                    consecutive_losses += 1
+                    last_loss_exit_idx = i
+                    actual_loss_count += 1
+                    actual_loss_pnls.append(total_cycle_pnl_u)
+                else:
+                    consecutive_losses = 0
+                    actual_win_count += 1
+                    actual_win_pnls.append(total_cycle_pnl_u)
+
+                if active_engine in engine_stats:
+                    engine_stats[active_engine]["n"] += 1
+                    engine_stats[active_engine]["pnl"] += total_cycle_pnl_u
+                    if not is_loss:
+                        engine_stats[active_engine]["wins"] += 1
+
+                if active_trade_log is not None:
+                    total_cycle_fees = active_trade_log["fees_u"] + exit_fee
+                    active_trade_log.update(
+                        {
+                            "exit_time_beijing": str(bj_full[i]),
+                            "exit_price": round(close_px, 6),
+                            "exit_sell_conf": exit_conf_val,
+                            "hold_minutes": int(hold_bars),
+                            "ratchet_max_stage": int(ratchet_stage),
+                            "exit_code": exit_code,
+                            "exit_reason_cn": exit_why,
+                            "max_favorable_excursion_pct": round(peak_ret * 100.0, 3),
+                            "max_adverse_excursion_pct": round(trough_ret * 100.0, 3),
+                            "total_net_pnl_u": round(total_cycle_pnl_u, 4),
+                            "total_net_ret_pct": round(total_cycle_ret_pct, 3),
+                            "total_fees_u": round(total_cycle_fees, 4),
+                            "is_win": not is_loss,
+                            "post_exit_equity_u": round(cash, 2),
+                        }
+                    )
+                    paired_trades_records.append(active_trade_log)
+                    b_idx = active_trade_log["entry_bar_idx"]
+                    wave_pnl_u_arr[b_idx] = round(total_cycle_pnl_u, 4)
+                    wave_ret_pct_arr[b_idx] = round(total_cycle_ret_pct, 3)
+                    is_losing_arr[b_idx] = is_loss
+                    mfe_pct_arr[b_idx] = round(peak_ret * 100.0, 3)
+                    mae_pct_arr[b_idx] = round(trough_ret * 100.0, 3)
+                    active_trade_log = None
+
+                closed_eng = active_engine
+                pos_best_px = 0.0
+                pos_worst_px = 0.0
+                ratchet_stage = 0
+                active_engine = "-"
+
+                cand_sig_arr[i] = "SELL"
+                mnt_sig_arr[i] = "SELL"
+                wave_id_arr[i] = actual_cycle_id
+                active_conf_arr[i] = exit_conf_val
+                exec_px_arr[i] = round(close_px, 6)
+                exec_period_arr[i] = str(periods[i])
+                is_actual_arr[i] = True
+                trade_u_arr[i] = round(-proceeds, 4)
+                trade_qty_arr[i] = round(-close_qty if closed_side == 1 else close_qty, 6)
+                trade_fee_u_arr[i] = round(exit_fee, 4)
+                mfe_pct_arr[i] = round(peak_ret * 100.0, 3)
+                mae_pct_arr[i] = round(trough_ret * 100.0, 3)
+                tier_arr[i] = "ACTUAL_EXIT"
+                engine_arr[i] = closed_eng
+                action_arr[i] = "SELL_ALL" if closed_side == 1 else "COVER_SHORT"
+                exit_tag_arr[i] = exit_code
+                wave_pnl_u_arr[i] = round(total_cycle_pnl_u, 4)
+                wave_ret_pct_arr[i] = round(total_cycle_ret_pct, 3)
+                is_losing_arr[i] = is_loss
+                side_cn = "多单平仓" if closed_side == 1 else "空单止盈平仓"
+                reason_arr[i] = (
+                    f"[1m{side_cn}({closed_eng}->{exit_why}) @ {periods[i]}] 持{hold_bars}m | 净利 {total_cycle_pnl_u:+.2f}U ({total_cycle_ret_pct:+.2f}%) | 现金 {cash:.1f}U"
+                )
+                if timing_pre_sell_arr[pre_sell_idx] and reason_arr[pre_sell_idx] == "-":
+                    reason_arr[pre_sell_idx] = f"[绿色平仓择时预警 @ {periods[pre_sell_idx]}] 下一分钟触发出场"
+
+                if in_cand_wave and i > cand_entry_idx:
+                    in_cand_wave = False
+
+        # ==================== 2) 15m SAR 主干驱动多空双向全天候顺势开仓 ====================
+        if not actual_traded_this_bar:
+            vol_ratio = v15[i] / max(v15_ma[i], 1e-9)
+            atr_pct = atr15[i] / max(c[i], 1e-9)
+            calm_vol_ok = atr_pct <= 0.0052
+            not_late_night = bool(hhmm_strs[i] < "23:35")
+
+            # --- 多头顺势引擎 A: 24h 多头 + 15m SAR 多头 + 4h 突破 ---
+            bull_macro_1d = (c[i] > e1440[i]) and (e420[i] > e1440[i] * 0.9980) and (e1440[i] >= e1440_lag2h[i] * 0.9990)
+            trig_long_a = (
+                bull_macro_1d
+                and calm_vol_ok
+                and bool(sar_bull[i])
+                and (btc_reg[i] == "上涨" or btc_sc[i] >= -0.05 or eth_ret15[i] >= 0.0018)
+                and (btc_ret15[i] > -0.0045)
+                and (((c[i] / max(e420[i], 1e-9)) - 1.0) < 0.028)
+                and (c_min3[i] > h6[i])
+                and (c[i] > e15[i])
+                and (vol_ratio >= 1.12)
+                and (54.0 <= rsi1h[i] <= 76.5)
+                and (clv5[i] >= 0.54)
+                and (b_conf[i] >= ENGINE_A_MIN_CONF)
+            )
+
+            # --- 多头顺势引擎 B: 15m SAR 多头 + 2h 日内顺势箱体突破 ---
+            trig_long_b = (
+                (not trig_long_a)
+                and calm_vol_ok
+                and bool(sar_bull[i])
+                and (btc_ret15[i] > -0.0045)
+                and (btc_sc[i] > -0.35)
+                and (c[i] > e105[i])
+                and (e15[i] > e105[i] * 1.0002)
+                and bool(e105_up[i])
+                and (((c[i] / max(e105[i], 1e-9)) - 1.0) < 0.018)
+                and (c_min2[i] > h2[i])
+                and (vol_ratio >= 1.18)
+                and (55.0 <= rsi1h[i] <= 74.5)
+                and (clv5[i] >= 0.57)
+                and (c[i] > o[i])
+                and (b_conf[i] >= ENGINE_B_MIN_CONF)
+            )
+
+            # --- 空头顺势主引擎 S: 熊市主跌段 + 15m SAR 空头 + 2h/4h 箱体破位顺势做空（收割 MNT -81.8% 熊市大波段！） ---
+            bear_macro_1d = (c[i] < e1440[i]) and (e420[i] < e1440[i] * 1.0015)
+            short_4h_brk = (
+                bear_macro_1d
+                and (c_max3[i] < l6[i])
+                and (((e420[i] / max(c[i], 1e-9)) - 1.0) < 0.028)
+                and (vol_ratio >= 1.12)
+                and (23.5 <= rsi1h[i] <= 46.5)
+                and (clv5[i] <= 0.46)
+                and (s_conf[i] >= ENGINE_A_MIN_CONF)
+            )
+            short_2h_brk = (
+                (c[i] < e105[i])
+                and (e15[i] < e105[i] * 0.9998)
+                and bool(e105_dn[i])
+                and (((e105[i] / max(c[i], 1e-9)) - 1.0) < 0.018)
+                and (c_max2[i] < l2[i])
+                and (vol_ratio >= 1.18)
+                and (25.5 <= rsi1h[i] <= 45.0)
+                and (clv5[i] <= 0.43)
+                and (c[i] < o[i])
+                and (s_conf[i] >= (ENGINE_B_MIN_CONF + 2))
+            )
+            trig_short_s = (
+                (not trig_long_a)
+                and (not trig_long_b)
+                and calm_vol_ok
+                and (not bool(sar_bull[i]))
+                and (btc_ret15[i] < 0.0040)
+                and (btc_sc[i] < 0.25)
+                and (short_4h_brk or short_2h_brk)
+            )
+
+            # --- 极端恐慌超卖深V做多引擎 C (高胜率奇兵) ---
+            trig_long_c = (
+                (not trig_long_a)
+                and (not trig_long_b)
+                and (not trig_short_s)
+                and (btc_ret15[i] > -0.0050)
+                and (wash_pct[i] <= -0.0200)
+                and (min_rsi15[i] <= 28.5)
+                and (rsi15_fast[i] >= 36.0)
+                and (c[i] > e15[i] * 1.0004)
+                and (e5[i] >= e15[i] * 0.9995)
+                and ((e105[i] / max(c[i], 1e-9) - 1.0) >= 0.0080)
+                and (vol_ratio >= 1.25)
+                and (clv5[i] >= 0.64)
+                and (c[i] > o[i])
+            )
+
+            chosen_engine = ""
+            target_side = 0
+            if trig_long_a:
+                chosen_engine, target_side = "TREND_6H_BRK", 1
+            elif trig_short_s:
+                chosen_engine, target_side = "SHORT_TREND_BRK", -1
+            elif trig_long_b:
+                chosen_engine, target_side = "INTRADAY_2H_BRK", 1
+            elif trig_long_c:
+                chosen_engine, target_side = "OVERSOLD_V_BOUNCE", 1
+
+            gap_ok = (i - max(last_actual_buy_idx, last_actual_exit_idx)) >= MIN_ENTRY_GAP_BARS
+            in_loss_pause = (consecutive_losses >= LOSS_STREAK_LIMIT) and ((i - last_loss_exit_idx) < LOSS_COOLDOWN_BARS)
+
+            cur_eq = cash + calc_pos_val(c[i])
+            if (pos_side == 0) and (not day_loss_locked) and not_late_night and (not in_loss_pause) and gap_ok and chosen_engine:
+                reserve_floor = cur_eq * MIN_CASH_RESERVE_RATIO
+                max_pos_cap_u = cur_eq * MAX_TOTAL_POS_RATIO
+                avail_spend = max(0.0, min(cash - reserve_floor, max_pos_cap_u))
+
+                if chosen_engine in ("TREND_6H_BRK", "SHORT_TREND_BRK"):
+                    eq_ratio = TREND_A_EQUITY_RATIO if (short_4h_brk or trig_long_a) else INTRADAY_B_EQUITY_RATIO
+                elif chosen_engine == "INTRADAY_2H_BRK":
+                    eq_ratio = INTRADAY_B_EQUITY_RATIO
+                else:
+                    eq_ratio = REVERSAL_C_EQUITY_RATIO
+
+                spend = min(cur_eq * eq_ratio, avail_spend)
+                min_ticket = min(MIN_SINGLE_BUY_U, cur_eq * 0.15)
+
+                if spend >= min_ticket and spend > 10.0:
+                    pre_idx = i - 1
+                    timing_pre_buy_arr[pre_idx] = True
+                    fill_px = float(c[i])
+                    conf_val = int(b_conf[i]) if target_side == 1 else int(s_conf[i])
+
+                    entry_fee = spend * FEE_RATE
+                    cum_fees_paid += entry_fee
+                    added_qty = (spend - entry_fee) / fill_px
+
+                    actual_cycle_id += 1
+                    in_cand_wave = True
+                    cand_wave_total += 1
+                    current_wave_id += 1
+                    cand_entry_idx = i
+                    cand_entry_px = fill_px
+
+                    pos_side = target_side
+                    entry_px = fill_px
+                    pos_best_px = h[i] if target_side == 1 else l[i]
+                    pos_worst_px = l[i] if target_side == 1 else h[i]
+                    ratchet_stage = 0
+                    active_engine = chosen_engine
+
+                    cash -= spend
+                    mnt_qty = added_qty
+                    pos_margin_u = spend
+                    last_actual_buy_idx = i
+                    if cash < min_cash_seen:
+                        min_cash_seen = cash
+
+                    actual_buy_count += 1
+                    if chosen_engine in ("TREND_6H_BRK", "SHORT_TREND_BRK"):
+                        actual_super_count += 1
+
+                    active_trade_log = {
+                        "trade_id": actual_cycle_id,
+                        "trade_engine": chosen_engine,
+                        "entry_bar_idx": i,
+                        "entry_time_beijing": str(bj_full[i]),
+                        "entry_price": round(fill_px, 6),
+                        "v_pivot_low": round(float(low_20m[i]), 6),
+                        "entry_spend_u": round(spend, 2),
+                        "entry_qty": round(added_qty * target_side, 4),
+                        "entry_buy_conf": conf_val,
+                        "entry_up_prob_pct": round(float(up_prob[i]), 2),
+                        "entry_critical_reason": str(crit_reasons[i]),
+                        "entry_btc_regime": str(btc_reg[i]),
+                        "entry_eth_regime": str(eth_reg[i]),
+                        "entry_rsi_1h": round(float(rsi1h[i]), 2),
+                        "entry_rsi_15m_fast": round(float(rsi15_fast[i]), 2),
+                        "entry_washout_stretch_pct": round(float(wash_pct[i] * 100.0), 3),
+                        "entry_vol_ratio": round(float(vol_ratio), 2),
+                        "entry_clv_5m": round(float(clv5[i]), 3),
+                        **{f"entry_{fn}": round(float(factor_mat[i, f_i]), 4) for f_i, fn in enumerate(FACTOR_NAMES)},
+                        "ratchet_max_stage": 0,
+                        "fees_u": entry_fee,
+                    }
+
+                    cand_sig_arr[i] = "BUY"
+                    mnt_sig_arr[i] = "BUY"
+                    wave_id_arr[i] = actual_cycle_id
+                    active_conf_arr[i] = conf_val
+                    exec_px_arr[i] = round(fill_px, 6)
+                    exec_period_arr[i] = str(periods[i])
+                    is_actual_arr[i] = True
+                    is_super_arr[i] = chosen_engine in ("TREND_6H_BRK", "SHORT_TREND_BRK")
+                    trade_u_arr[i] = round(spend, 4)
+                    trade_qty_arr[i] = round(added_qty * target_side, 6)
+                    trade_fee_u_arr[i] = round(entry_fee, 4)
+                    tier_arr[i] = "WF_1M_BUY"
+                    engine_arr[i] = chosen_engine
+                    action_arr[i] = "BUY_OPEN" if target_side == 1 else "SHORT_OPEN"
+                    exit_tag_arr[i] = chosen_engine
+                    dir_label = "顺势做多" if target_side == 1 else "顺势1x做空"
+                    reason_arr[i] = (
+                        f"[1m实盘{dir_label} #{actual_cycle_id} ({chosen_engine}) @ {periods[i]}] 置信:{conf_val} 投入 {spend:.1f}U | 现金 {cash:.1f}U"
+                    )
+                    if timing_pre_buy_arr[pre_idx] and reason_arr[pre_idx] == "-":
+                        reason_arr[pre_idx] = f"[绿色开仓择时预警 @ {periods[pre_idx]}] 下一分钟 {periods[i]} 实盘{dir_label}"
+
+        mkt_val = calc_pos_val(c[i])
+        tot_eq = cash + mkt_val
+        tot_pnl = tot_eq - INITIAL_CAPITAL_U
+
+        coin_natural_pnl = INITIAL_CAPITAL_U * ((c[i] / max(base_c, 1e-9)) - 1.0)
+        script_alpha_pnl = tot_pnl - coin_natural_pnl
+
+        cash_arr[i] = round(cash, 4)
+        qty_arr[i] = round(mnt_qty * pos_side, 6)
+        val_arr[i] = round(mkt_val, 4)
+        eq_arr[i] = round(tot_eq, 4)
+        pos_ratio_arr[i] = round((mkt_val / max(tot_eq, 1e-9)) * 100.0, 2)
+        avg_cost_px_arr[i] = round(entry_px, 6) if pos_side != 0 else 0.0
+        pnl_arr[i] = round(tot_pnl, 4)
+        coin_pnl_arr[i] = round(coin_natural_pnl, 4)
+        script_pnl_arr[i] = round(script_alpha_pnl, 4)
+        gross_hold_arr[i] = round(cum_gross_hold_pnl, 4)
+        fees_arr[i] = round(cum_fees_paid, 4)
+        day_pnl_arr[i] = round(daily_realized_pnl, 4)
+        day_locked_arr[i] = day_loss_locked
+
+    if active_trade_log is not None and pos_side != 0 and mnt_qty > 1e-9 and n > 0:
+        raw_end_val = calc_pos_val(float(c[-1]))
+        est_exit_fee = (mnt_qty * float(c[-1])) * FEE_RATE
+        tot_open_pnl = (raw_end_val - est_exit_fee) - pos_margin_u
+        tot_open_ret = (tot_open_pnl / max(pos_margin_u, 1e-9)) * 100.0
+        if pos_side == 1:
+            mfe_open = ((pos_best_px / max(entry_px, 1e-9)) - 1.0) * 100.0
+            mae_open = ((pos_worst_px / max(entry_px, 1e-9)) - 1.0) * 100.0
+        else:
+            mfe_open = ((entry_px - pos_best_px) / max(entry_px, 1e-9)) * 100.0
+            mae_open = ((entry_px - pos_worst_px) / max(entry_px, 1e-9)) * 100.0
+        active_trade_log.update(
+            {
+                "exit_time_beijing": "OPEN_POSITION",
+                "exit_price": round(float(c[-1]), 6),
+                "exit_sell_conf": int(s_conf[-1]) if pos_side == 1 else int(b_conf[-1]),
+                "hold_minutes": int((n - 1) - active_trade_log["entry_bar_idx"]),
+                "ratchet_max_stage": int(ratchet_stage),
+                "exit_code": "HOLDING_OPEN",
+                "exit_reason_cn": "当前持仓中(按最新收盘估算)",
+                "max_favorable_excursion_pct": round(mfe_open, 3),
+                "max_adverse_excursion_pct": round(mae_open, 3),
+                "total_net_pnl_u": round(tot_open_pnl, 4),
+                "total_net_ret_pct": round(tot_open_ret, 3),
+                "total_fees_u": round(active_trade_log["fees_u"], 4),
+                "is_win": bool(tot_open_pnl >= 0.0),
+                "post_exit_equity_u": round(cash + raw_end_val, 2),
+            }
+        )
+        paired_trades_records.append(active_trade_log)
+
+    out = df.copy()
+    out["cand_signal"] = cand_sig_arr
+    out["mnt_signal"] = mnt_sig_arr
+    out["timing_pre_buy"] = timing_pre_buy_arr
+    out["timing_pre_sell"] = timing_pre_sell_arr
+    out["exec_period_beijing"] = exec_period_arr
+    out["is_actual_exec"] = is_actual_arr
+    out["signal_confidence"] = active_conf_arr
+    out["trade_tier"] = tier_arr
+    out["trade_engine"] = engine_arr
+    out["trade_action"] = action_arr
+    out["exit_tag"] = exit_tag_arr
+    out["trade_reason"] = reason_arr
+    out["wave_id"] = wave_id_arr
+    out["wave_pnl_u"] = wave_pnl_u_arr
+    out["wave_ret_pct"] = wave_ret_pct_arr
+    out["mfe_pct"] = mfe_pct_arr
+    out["mae_pct"] = mae_pct_arr
+    out["is_losing_wave"] = is_losing_arr
+    out["is_super_wave"] = is_super_arr
+    out["daily_realized_pnl_u"] = day_pnl_arr
+    out["daily_1pct_locked"] = day_locked_arr
+    out["exec_price"] = exec_px_arr
+    out["trade_u"] = trade_u_arr
+    out["trade_qty"] = trade_qty_arr
+    out["trade_fee_u"] = trade_fee_u_arr
+    out["pos_ratio_pct"] = pos_ratio_arr
+    out["avg_cost_price"] = avg_cost_px_arr
+    out["cash_u"] = cash_arr
+    out["mnt_qty"] = qty_arr
+    out["mnt_value_u"] = val_arr
+    out["total_equity_u"] = eq_arr
+    out["cum_pnl_u"] = pnl_arr
+    out["coin_price_pnl_u"] = coin_pnl_arr
+    out["script_pnl_u"] = script_pnl_arr
+    out["gross_hold_pnl_u"] = gross_hold_arr
+    out["fees_paid_u"] = fees_arr
+
+    paired_df = pd.DataFrame(paired_trades_records)
+    for drop_col in ("entry_bar_idx", "v_pivot_low"):
+        if len(paired_df) > 0 and drop_col in paired_df.columns:
+            paired_df = paired_df.drop(columns=[drop_col])
+
+    out.attrs["cand_wave_total"] = cand_wave_total
+    out.attrs["cand_win_rate"] = round(cand_win_count / max(1, cand_win_count + cand_loss_count) * 100.0, 1)
+    out.attrs["actual_buy_count"] = actual_buy_count
+    out.attrs["actual_sell_count"] = actual_sell_count
+    out.attrs["actual_win_count"] = actual_win_count
+    out.attrs["actual_loss_count"] = actual_loss_count
+    out.attrs["actual_super_count"] = actual_super_count
+    out.attrs["actual_win_rate"] = round(actual_win_count / max(1, actual_win_count + actual_loss_count) * 100.0, 1)
+    out.attrs["avg_win_u"] = round(float(np.mean(actual_win_pnls)), 4) if actual_win_pnls else 0.0
+    out.attrs["avg_loss_u"] = round(float(np.mean(actual_loss_pnls)), 4) if actual_loss_pnls else 0.0
+    out.attrs["min_cash_seen"] = round(float(min_cash_seen), 2)
+    out.attrs["total_fees_paid_u"] = round(float(cum_fees_paid), 2)
+    out.attrs["total_gross_hold_u"] = round(float(cum_gross_hold_pnl), 2)
+    out.attrs["engine_stats"] = engine_stats
+    return out, paired_df

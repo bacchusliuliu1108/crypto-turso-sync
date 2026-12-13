@@ -1,0 +1,174 @@
+"""
+Walk-Forward v7.0 波段谷底拐点模型训练模块 (model_trainer.py)：
+专门针对 90 分钟日内波段（谷底进 -> 波峰出）构建非对称 MFE/MAE 标签，
+在每个 7 天滚动窗口内聚焦多头谷底拐点样本训练有符号标准化岭回归（严格零未来函数）。
+"""
+
+import numpy as np
+import pandas as pd
+
+from .config import (
+    BEIJING_TZ,
+    FACTOR_NAMES,
+    FEE_RATE,
+    TB_HORIZON_BARS,
+    TB_PT_PCT,
+    TB_SL_PCT,
+    TF_MS,
+    WF_RETRAIN_STEP_BARS,
+    WF_TRAIN_WINDOW_BARS,
+    atomic_write_json,
+)
+
+MODEL_SCHEMA_VERSION = "wf_valley_v7.0"
+DEFAULT_PRIOR_WEIGHTS = [0.05, 0.05, 0.18, 0.22, 0.12, 0.14, 0.12, 0.12]
+
+
+def compute_valley_wave_90m_labels(c: np.ndarray, h: np.ndarray, l: np.ndarray) -> np.ndarray:
+    n = len(c)
+    y = np.zeros(n, dtype=float)
+    if n <= 30:
+        return y
+
+    roundtrip_fee = 2.0 * FEE_RATE
+    s_h = pd.Series(h)
+    s_l = pd.Series(l)
+    s_c = pd.Series(c)
+
+    max_h_25 = s_h.iloc[::-1].rolling(25, min_periods=1).max().iloc[::-1].shift(-1).to_numpy()
+    min_l_25 = s_l.iloc[::-1].rolling(25, min_periods=1).min().iloc[::-1].shift(-1).to_numpy()
+    max_h_full = s_h.iloc[::-1].rolling(TB_HORIZON_BARS, min_periods=1).max().iloc[::-1].shift(-1).to_numpy()
+    min_l_full = s_l.iloc[::-1].rolling(TB_HORIZON_BARS, min_periods=1).min().iloc[::-1].shift(-1).to_numpy()
+    c_end = s_c.shift(-TB_HORIZON_BARS).bfill().to_numpy()
+
+    safe_c = np.maximum(c, 1e-9)
+    up_25 = np.nan_to_num((max_h_25 / safe_c) - 1.0, nan=0.0)
+    dn_25 = np.nan_to_num(1.0 - (min_l_25 / safe_c), nan=0.0)
+    up_full = np.nan_to_num((max_h_full / safe_c) - 1.0, nan=0.0)
+    dn_full = np.nan_to_num(1.0 - (min_l_full / safe_c), nan=0.0)
+    net_end = np.nan_to_num((c_end / safe_c) - 1.0 - roundtrip_fee, nan=0.0)
+
+    # 进场 25 分钟内先破谷底止损 (-0.55%) 且未触发棘轮 (+0.52%) 为假拐点负样本
+    fast_stopped = (dn_25 >= TB_SL_PCT) & (up_25 < 0.0052)
+    # 90 分钟内波段顺向展开 >= +1.15% 且最大回撤可控为优质真谷底正样本
+    clean_wave = (~fast_stopped) & ((up_25 >= 0.0085) | ((up_full >= TB_PT_PCT) & (dn_full < TB_SL_PCT * 1.25)))
+    cont_score = np.clip((up_full * 0.75 - dn_full * 0.85 + net_end * 0.25 - roundtrip_fee) / TB_PT_PCT, -0.95, 0.95)
+
+    y = np.where(fast_stopped, -1.0, np.where(clean_wave, 1.0, cont_score))
+    if n > TB_HORIZON_BARS:
+        y[-TB_HORIZON_BARS:] = 0.0
+    return np.nan_to_num(y, nan=0.0)
+
+
+def train_walk_forward_model(
+    feature_df: pd.DataFrame,
+    model_save_path: str | None = None,
+) -> dict:
+    n = len(feature_df)
+    ts_arr = feature_df["ts_1m"].to_numpy(dtype=np.int64)
+    c = feature_df["mnt_close"].to_numpy(dtype=float)
+    h = feature_df["mnt_high"].to_numpy(dtype=float)
+    l = feature_df["mnt_low"].to_numpy(dtype=float)
+    cross_up = feature_df["ema7_cross_up"].to_numpy(dtype=bool)
+    X = np.nan_to_num(feature_df[FACTOR_NAMES].to_numpy(dtype=float), nan=0.0)
+    k_dim = len(FACTOR_NAMES)
+
+    y_tb = compute_valley_wave_90m_labels(c, h, l)
+
+    prior_w = np.array(DEFAULT_PRIOR_WEIGHTS, dtype=float)
+    prior_w = prior_w / np.sum(np.abs(prior_w))
+
+    latest_w = prior_w.copy()
+    latest_b = 0.0
+    latest_sc_mean = 0.0
+    latest_sc_std = 0.16
+    eye = np.eye(k_dim)
+    retrain_count = 0
+    windows_schedule: list[dict] = []
+
+    for test_start in range(0, n, WF_RETRAIN_STEP_BARS):
+        test_end = min(n, test_start + WF_RETRAIN_STEP_BARS)
+        train_end = test_start - TB_HORIZON_BARS
+        train_start = max(1500, train_end - WF_TRAIN_WINDOW_BARS)
+
+        w_curr = latest_w.copy()
+        b_curr = latest_b
+        sc_mean = latest_sc_mean
+        sc_std = latest_sc_std
+
+        if train_end > train_start + 3000:
+            up_idx = np.flatnonzero(cross_up[train_start:train_end])
+            if len(up_idx) > 2500:
+                up_idx = up_idx[::2]
+            bg_idx = np.arange(0, train_end - train_start, 30, dtype=int)
+            sample_rel = np.unique(np.concatenate([up_idx, bg_idx]))
+
+            if len(sample_rel) >= 60:
+                X_tr = X[train_start + sample_rel]
+                y_tr = y_tb[train_start + sample_rel]
+
+                x_mu = np.mean(X_tr, axis=0)
+                x_sd = np.maximum(np.std(X_tr, axis=0), 0.05)
+                Xz = (X_tr - x_mu) / x_sd
+                y_mu = float(np.mean(y_tr))
+
+                reg_lambda = max(40.0, 0.30 * len(y_tr))
+                w_z = np.linalg.solve(
+                    Xz.T @ Xz + reg_lambda * eye,
+                    Xz.T @ (y_tr - y_mu) + reg_lambda * 0.15 * (prior_w * x_sd),
+                )
+                w_raw = np.clip(np.nan_to_num(w_z / x_sd, nan=0.0), -0.40, 0.55)
+                l1_norm = float(np.sum(np.abs(w_raw)))
+                if l1_norm > 1e-6:
+                    w_curr = 0.85 * (w_raw / l1_norm) + 0.15 * prior_w
+                b_curr = float(-np.dot(x_mu, w_curr))
+
+                eval_rel = up_idx if len(up_idx) >= 30 else sample_rel
+                tr_scores = X[train_start + eval_rel] @ w_curr + b_curr
+                sc_mean = float(np.median(tr_scores))
+                sc_std = float(max(np.std(tr_scores), 0.05))
+
+                latest_w = w_curr.copy()
+                latest_b = b_curr
+                latest_sc_mean = sc_mean
+                latest_sc_std = sc_std
+                retrain_count += 1
+
+        windows_schedule.append(
+            {
+                "start_ts": int(ts_arr[test_start]),
+                "end_ts": int(ts_arr[test_end - 1]),
+                "weights": [round(float(x), 6) for x in w_curr],
+                "intercept": round(float(b_curr), 6),
+                "score_mean": round(float(sc_mean), 6),
+                "score_std": round(float(sc_std), 6),
+            }
+        )
+
+    now_bj = pd.Timestamp.now(tz=BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+    artifact = {
+        "schema_version": MODEL_SCHEMA_VERSION,
+        "trained_at_beijing": now_bj,
+        "feature_names": list(FACTOR_NAMES),
+        "retrain_count": retrain_count,
+        "earliest_data_ts": int(ts_arr[0]) if n > 0 else 0,
+        "trained_last_ts": int(ts_arr[-1]) if n > 0 else 0,
+        "retrain_step_ms": int(WF_RETRAIN_STEP_BARS * TF_MS),
+        "latest_weights": {fn: round(float(latest_w[idx]), 4) for idx, fn in enumerate(FACTOR_NAMES)},
+        "latest_weights_vec": [round(float(x), 6) for x in latest_w],
+        "latest_intercept": round(float(latest_b), 6),
+        "latest_score_mean": round(float(latest_sc_mean), 6),
+        "latest_score_std": round(float(latest_sc_std), 6),
+        "windows": windows_schedule,
+    }
+
+    if model_save_path:
+        atomic_write_json(artifact, model_save_path)
+        print(
+            f"  - [Walk-Forward v7.0 波段谷底模型训练完成并已落盘] 滚动校准 {retrain_count} 个周期窗口 -> {model_save_path}",
+            flush=True,
+        )
+    else:
+        print(f"  - [Walk-Forward v7.0 波段谷底模型训练完成] 共滚动校准 {retrain_count} 个周期窗口", flush=True)
+
+    return artifact

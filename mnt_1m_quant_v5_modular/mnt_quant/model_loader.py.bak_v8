@@ -1,0 +1,161 @@
+"""
+模型读取与波段谷底评分推理模块 (model_loader.py - v7.0)：
+自动检测旧模型并重训升级至 wf_valley_v7.0，输出无漂移波段起涨置信度。
+"""
+
+import json
+import os
+import numpy as np
+import pandas as pd
+
+from .config import FACTOR_NAMES
+from .model_trainer import MODEL_SCHEMA_VERSION, train_walk_forward_model
+
+
+def load_model_artifact(model_path: str) -> dict | None:
+    if not model_path or not os.path.exists(model_path) or os.path.getsize(model_path) == 0:
+        return None
+    try:
+        with open(model_path, "r", encoding="utf-8") as f:
+            art = json.load(f)
+        if art.get("schema_version") != MODEL_SCHEMA_VERSION:
+            print(
+                f"  🔄 [模型自动重训升级] 检测到旧模型 ({art.get('schema_version')})，立即训练全天候谷底波段模型 {MODEL_SCHEMA_VERSION}...",
+                flush=True,
+            )
+            return None
+        if art.get("feature_names") != list(FACTOR_NAMES):
+            return None
+        if not art.get("windows") or not art.get("latest_weights_vec"):
+            return None
+        return art
+    except Exception as e:
+        print(f"  ⚠️ [模型读取] 本地模型文件异常 ({e})，将自动触发重新训练。", flush=True)
+        return None
+
+
+def is_model_fresh_for_data(
+    artifact: dict | None,
+    earliest_ts: int,
+    latest_ts: int,
+    force_retrain: bool = False,
+) -> bool:
+    if force_retrain or artifact is None:
+        return False
+    saved_earliest = int(artifact.get("earliest_data_ts", 0))
+    saved_latest = int(artifact.get("trained_last_ts", 0))
+    step_ms = int(artifact.get("retrain_step_ms", 7 * 1440 * 60 * 1000))
+
+    if earliest_ts < saved_earliest - 120 * 60 * 1000:
+        return False
+    if (latest_ts - saved_latest) >= step_ms:
+        return False
+    return True
+
+
+def score_features_with_model(feature_df: pd.DataFrame, artifact: dict) -> tuple[pd.DataFrame, dict[str, float]]:
+    n = len(feature_df)
+    ts_arr = feature_df["ts_1m"].to_numpy(dtype=np.int64)
+    c = feature_df["mnt_close"].to_numpy(dtype=float)
+    boll_up = feature_df["boll_up"].to_numpy(dtype=float)
+    boll_dn = feature_df["boll_dn"].to_numpy(dtype=float)
+    wash_pct = feature_df["washout_stretch_pct"].to_numpy(dtype=float)
+    min_rsi15 = feature_df["min_rsi15_20m"].to_numpy(dtype=float)
+    e5 = feature_df["ema_5m_raw"].to_numpy(dtype=float)
+    clv5 = feature_df["clv_5m"].to_numpy(dtype=float)
+    is_crit = feature_df["is_critical_point"].to_numpy(dtype=bool)
+    X = np.nan_to_num(feature_df[FACTOR_NAMES].to_numpy(dtype=float), nan=0.0)
+
+    latest_w = np.array(artifact["latest_weights_vec"], dtype=float)
+    latest_b = float(artifact.get("latest_intercept", 0.0))
+    latest_mu = float(artifact.get("latest_score_mean", 0.0))
+    latest_sd = max(float(artifact.get("latest_score_std", 0.15)), 0.05)
+
+    raw_scores = X @ latest_w + latest_b
+    z_scores = (raw_scores - latest_mu) / latest_sd
+
+    for win in artifact.get("windows", []):
+        s_idx = int(np.searchsorted(ts_arr, int(win["start_ts"]), side="left"))
+        e_idx = int(np.searchsorted(ts_arr, int(win["end_ts"]), side="right"))
+        if e_idx > s_idx:
+            w_vec = np.array(win["weights"], dtype=float)
+            b_val = float(win["intercept"])
+            w_mu = float(win.get("score_mean", 0.0))
+            w_sd = max(float(win.get("score_std", 0.15)), 0.05)
+            seg_raw = X[s_idx:e_idx] @ w_vec + b_val
+            raw_scores[s_idx:e_idx] = seg_raw
+            z_scores[s_idx:e_idx] = (seg_raw - w_mu) / w_sd
+
+    boll_pct_b = (c - boll_dn) / np.maximum(boll_up - boll_dn, 1e-9)
+    roof_pen = np.maximum(0.0, boll_pct_b - 1.15) * 2.2
+    v_reversal_boost = np.where(
+        (wash_pct <= -0.0125) & (min_rsi15 <= 33.5) & (c > e5) & (clv5 >= 0.58),
+        0.95 + np.clip((-wash_pct - 0.0125) * 25.0, 0.0, 0.90),
+        0.0,
+    )
+
+    logit = np.clip((z_scores * 0.85 + 0.35 + v_reversal_boost - roof_pen), -10.0, 10.0)
+    next_up_prob = np.nan_to_num(1.0 / (1.0 + np.exp(-logit)), nan=0.5)
+
+    next_conf = np.clip(np.round(50.0 + np.abs(next_up_prob - 0.5) * 98.0), 1, 99).astype(int)
+    next_dir = np.where(
+        next_up_prob >= 0.53,
+        "UP",
+        np.where(next_up_prob <= 0.47, "DOWN", "FLAT"),
+    )
+
+    buy_conf = np.clip(np.round(next_up_prob * 99.0), 1, 99).astype(int)
+    sell_conf = np.clip(np.round((1.0 - next_up_prob) * 99.0), 1, 99).astype(int)
+
+    contrib = np.abs(X * latest_w)
+    top_idx = np.argsort(-contrib, axis=1)[:, :3]
+    crit_reasons = feature_df["critical_reason"].to_numpy(dtype=object)
+    up_pct_arr = next_up_prob * 100.0
+    dn_pct_arr = (1.0 - next_up_prob) * 100.0
+    f_arr = np.array(FACTOR_NAMES, dtype=object)
+
+    buy_detail = []
+    sell_detail = []
+    for i in range(n):
+        t0, t1, t2 = top_idx[i, 0], top_idx[i, 1], top_idx[i, 2]
+        tag_str = (
+            f"{f_arr[t0]}:{X[i, t0]:+.2f}(w={latest_w[t0]:+.2f}), "
+            f"{f_arr[t1]}:{X[i, t1]:+.2f}(w={latest_w[t1]:+.2f}), "
+            f"{f_arr[t2]}:{X[i, t2]:+.2f}(w={latest_w[t2]:+.2f})"
+        )
+        c_tag = f"[{crit_reasons[i]}]" if is_crit[i] else "[非临界点]"
+        buy_detail.append(f"{c_tag} 波段胜率={up_pct_arr[i]:.1f}% | {tag_str}")
+        sell_detail.append(f"{c_tag} 转弱概率={dn_pct_arr[i]:.1f}% | {tag_str}")
+
+    out = feature_df.copy()
+    out["next_bar_up_prob_pct"] = np.round(up_pct_arr, 2)
+    out["next_bar_pred_dir"] = next_dir
+    out["next_bar_confidence"] = next_conf
+    out["meta_signed_strength"] = np.round(np.clip(z_scores * 0.45, -1.0, 1.0), 4)
+    out["buy_confidence"] = buy_conf
+    out["sell_confidence"] = sell_conf
+    out["buy_conf_detail"] = buy_detail
+    out["sell_conf_detail"] = sell_detail
+
+    weights_dict = {fn: round(float(latest_w[idx]), 4) for idx, fn in enumerate(FACTOR_NAMES)}
+    return out, weights_dict
+
+
+def load_or_train_and_score(
+    feature_df: pd.DataFrame,
+    model_path: str,
+    force_retrain: bool = False,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    earliest_ts = int(feature_df["ts_1m"].iloc[0]) if len(feature_df) > 0 else 0
+    latest_ts = int(feature_df["ts_1m"].iloc[-1]) if len(feature_df) > 0 else 0
+
+    artifact = load_model_artifact(model_path)
+    if is_model_fresh_for_data(artifact, earliest_ts, latest_ts, force_retrain=force_retrain):
+        print(
+            f"  - [模型读取复用] 已加载本地 v7.0 波段谷底模型 ({os.path.basename(model_path)} | 训练于 {artifact.get('trained_at_beijing')})",
+            flush=True,
+        )
+    else:
+        artifact = train_walk_forward_model(feature_df, model_save_path=model_path)
+
+    return score_features_with_model(feature_df, artifact)

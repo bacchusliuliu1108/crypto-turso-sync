@@ -1,0 +1,157 @@
+"""
+模型读取与推理打分模块 (model_loader.py)：
+1. 从磁盘读取已训练好的 JSON 模型文件 (`mnt_1m_wf_model.json`) 并校验 schema 与特征完整性；
+2. 判断模型是否仍在 7 天滚动有效期内：有效期内 15s 实时轮询直接毫秒级复用模型推理，无需重复训练 52 万行数据；
+3. 按历史滚动时间窗与最新权重向量完成零泄露打分与 Top-3 因子归因。
+"""
+
+import json
+import os
+import numpy as np
+import pandas as pd
+
+from .config import FACTOR_NAMES
+from .model_trainer import MODEL_SCHEMA_VERSION, train_walk_forward_model
+
+
+def load_model_artifact(model_path: str) -> dict | None:
+    """从磁盘安全加载已持久化的 Walk-Forward 模型文件。"""
+    if not model_path or not os.path.exists(model_path) or os.path.getsize(model_path) == 0:
+        return None
+    try:
+        with open(model_path, "r", encoding="utf-8") as f:
+            art = json.load(f)
+        if art.get("schema_version") != MODEL_SCHEMA_VERSION:
+            return None
+        if art.get("feature_names") != list(FACTOR_NAMES):
+            return None
+        if not art.get("windows") or not art.get("latest_weights_vec"):
+            return None
+        return art
+    except Exception as e:
+        print(f"  ⚠️ [模型读取] 本地模型文件损坏或格式变更 ({e})，将自动触发重新训练。", flush=True)
+        return None
+
+
+def is_model_fresh_for_data(
+    artifact: dict | None,
+    earliest_ts: int,
+    latest_ts: int,
+    force_retrain: bool = False,
+) -> bool:
+    """校验已存盘模型是否覆盖当前历史起点且未超过下一个 7 天滚动重训阈值。"""
+    if force_retrain or artifact is None:
+        return False
+    saved_earliest = int(artifact.get("earliest_data_ts", 0))
+    saved_latest = int(artifact.get("trained_last_ts", 0))
+    step_ms = int(artifact.get("retrain_step_ms", 7 * 1440 * 60 * 1000))
+
+    # 若当前数据的历史起点比模型记录早 2 小时以上，需重训覆盖更早区间
+    if earliest_ts < saved_earliest - 120 * 60 * 1000:
+        return False
+    # 若新增 K 线跨度尚未达到 7 天滚动重训步长，直接复用本地模型做实时推理
+    if (latest_ts - saved_latest) >= step_ms:
+        return False
+    return True
+
+
+def score_features_with_model(feature_df: pd.DataFrame, artifact: dict) -> tuple[pd.DataFrame, dict[str, float]]:
+    """使用加载的模型 artifact 对全量/增量特征进行样本外打分与因子贡献归因。"""
+    n = len(feature_df)
+    ts_arr = feature_df["ts_1m"].to_numpy(dtype=np.int64)
+    c = feature_df["mnt_close"].to_numpy(dtype=float)
+    e240 = feature_df["ema_28"].to_numpy(dtype=float)
+    wash_pct = feature_df["washout_stretch_pct"].to_numpy(dtype=float)
+    min_rsi15 = feature_df["min_rsi15_20m"].to_numpy(dtype=float)
+    e15 = feature_df["ema_15m_raw"].to_numpy(dtype=float)
+    clv5 = feature_df["clv_5m"].to_numpy(dtype=float)
+    is_crit = feature_df["is_critical_point"].to_numpy(dtype=bool)
+    X = np.nan_to_num(feature_df[FACTOR_NAMES].to_numpy(dtype=float), nan=0.0)
+
+    latest_w = np.array(artifact["latest_weights_vec"], dtype=float)
+    latest_b = float(artifact.get("latest_intercept", 0.0))
+
+    # 默认使用最新窗口权重覆盖末尾新增的实时增量 K 线，历史区间严格按对应滚动窗口样本外权重还原
+    raw_scores = X @ latest_w + latest_b
+    for win in artifact.get("windows", []):
+        s_idx = int(np.searchsorted(ts_arr, int(win["start_ts"]), side="left"))
+        e_idx = int(np.searchsorted(ts_arr, int(win["end_ts"]), side="right"))
+        if e_idx > s_idx:
+            w_vec = np.array(win["weights"], dtype=float)
+            b_val = float(win["intercept"])
+            raw_scores[s_idx:e_idx] = X[s_idx:e_idx] @ w_vec + b_val
+
+    dist_4h = (c / np.maximum(e240, 1e-9)) - 1.0
+    overext_pen = np.maximum(0.0, dist_4h - 0.028) * 16.0
+    v_reversal_boost = np.where(
+        (wash_pct <= -0.0175) & (min_rsi15 <= 31.0) & (c > e15) & (clv5 >= 0.60),
+        0.48 + np.clip((-wash_pct - 0.0175) * 12.0, 0.0, 0.35),
+        0.0,
+    )
+
+    logit = np.clip((raw_scores + v_reversal_boost - overext_pen) * 3.9, -12.0, 12.0)
+    next_up_prob = np.nan_to_num(1.0 / (1.0 + np.exp(-logit)), nan=0.5)
+
+    next_conf = np.clip(np.round(50.0 + np.abs(next_up_prob - 0.5) * 98.0), 1, 99).astype(int)
+    next_dir = np.where(
+        next_up_prob >= 0.53,
+        "UP",
+        np.where(next_up_prob <= 0.47, "DOWN", "FLAT"),
+    )
+
+    buy_conf = np.clip(np.round(next_up_prob * 99.0), 1, 99).astype(int)
+    sell_conf = np.clip(np.round((1.0 - next_up_prob) * 99.0), 1, 99).astype(int)
+
+    contrib = np.abs(X * latest_w)
+    top_idx = np.argsort(-contrib, axis=1)[:, :3]
+    crit_reasons = feature_df["critical_reason"].to_numpy(dtype=object)
+    up_pct_arr = next_up_prob * 100.0
+    dn_pct_arr = (1.0 - next_up_prob) * 100.0
+    f_arr = np.array(FACTOR_NAMES, dtype=object)
+
+    buy_detail = []
+    sell_detail = []
+    for i in range(n):
+        t0, t1, t2 = top_idx[i, 0], top_idx[i, 1], top_idx[i, 2]
+        tag_str = (
+            f"{f_arr[t0]}:{X[i, t0]:+.2f}(w={latest_w[t0]:+.2f}), "
+            f"{f_arr[t1]}:{X[i, t1]:+.2f}(w={latest_w[t1]:+.2f}), "
+            f"{f_arr[t2]}:{X[i, t2]:+.2f}(w={latest_w[t2]:+.2f})"
+        )
+        c_tag = f"[{crit_reasons[i]}]" if is_crit[i] else "[非临界点]"
+        buy_detail.append(f"{c_tag} 波段胜率={up_pct_arr[i]:.1f}% | {tag_str}")
+        sell_detail.append(f"{c_tag} 转弱概率={dn_pct_arr[i]:.1f}% | {tag_str}")
+
+    out = feature_df.copy()
+    out["next_bar_up_prob_pct"] = np.round(up_pct_arr, 2)
+    out["next_bar_pred_dir"] = next_dir
+    out["next_bar_confidence"] = next_conf
+    out["meta_signed_strength"] = np.round(np.clip(raw_scores * 2.0, -1.0, 1.0), 4)
+    out["buy_confidence"] = buy_conf
+    out["sell_confidence"] = sell_conf
+    out["buy_conf_detail"] = buy_detail
+    out["sell_conf_detail"] = sell_detail
+
+    weights_dict = {fn: round(float(latest_w[idx]), 4) for idx, fn in enumerate(FACTOR_NAMES)}
+    return out, weights_dict
+
+
+def load_or_train_and_score(
+    feature_df: pd.DataFrame,
+    model_path: str,
+    force_retrain: bool = False,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    """优先直接读取本地已训练模型推理；若无模型、已过7天重训周期或指定 --retrain，则触发训练并更新模型文件。"""
+    earliest_ts = int(feature_df["ts_1m"].iloc[0]) if len(feature_df) > 0 else 0
+    latest_ts = int(feature_df["ts_1m"].iloc[-1]) if len(feature_df) > 0 else 0
+
+    artifact = load_model_artifact(model_path)
+    if is_model_fresh_for_data(artifact, earliest_ts, latest_ts, force_retrain=force_retrain):
+        print(
+            f"  - [模型读取复用] 已直接加载本地模型 ({os.path.basename(model_path)} | 训练于 {artifact.get('trained_at_beijing')}) 进行极速推理",
+            flush=True,
+        )
+    else:
+        artifact = train_walk_forward_model(feature_df, model_save_path=model_path)
+
+    return score_features_with_model(feature_df, artifact)
